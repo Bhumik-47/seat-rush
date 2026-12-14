@@ -1,0 +1,16 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #020617;
+    color: #f1f5f9;
+  }
+}
+
+.stage-arc {
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.25) 0%, rgba(56, 189, 248, 0.02) 100%);
+  border-top: 3px solid #38bdf8;
+  box-shadow: 0 -10px 30px -5px rgba(56, 189, 248, 0.35);
+}
