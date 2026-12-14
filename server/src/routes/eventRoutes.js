@@ -5,6 +5,7 @@ import {
   lockSeat,
   confirmSeat,
   getEventBookings,
+  getEventTelemetry,
   resetEvent,
 } from '../controllers/eventController.js';
 
@@ -15,6 +16,7 @@ router.get('/:id/seats', getEventSeats);
 router.post('/:id/lock', lockSeat);
 router.post('/:id/confirm', confirmSeat);
 router.get('/:id/bookings', getEventBookings);
+router.get('/:id/telemetry', getEventTelemetry);
 router.post('/:id/reset', resetEvent);
 
 export default router;

@@ -1,9 +1,10 @@
 const BASE = '/api';
 
-async function request(path, options = {}) {
+async function request(path, options = {}, mode = 'optimized') {
   const res = await fetch(`${BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
+      'X-Architecture-Mode': mode,
       ...(options.headers || {}),
     },
     ...options,
@@ -19,34 +20,44 @@ async function request(path, options = {}) {
   return data;
 }
 
-export function fetchEvents() {
-  return request('/events');
+export function fetchEvents(mode = 'optimized') {
+  return request('/events', {}, mode);
 }
 
-export function fetchEventSeats(eventId) {
-  return request(`/events/${eventId}/seats`);
+export function fetchEventSeats(eventId, mode = 'optimized') {
+  return request(`/events/${eventId}/seats`, {}, mode);
 }
 
-export function lockSeat(eventId, seatCode, userId) {
-  return request(`/events/${eventId}/lock`, {
-    method: 'POST',
-    body: JSON.stringify({ seatCode, userId }),
-  });
+export function lockSeat(eventId, seatCode, userId, mode = 'optimized') {
+  return request(
+    `/events/${eventId}/lock`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ seatCode, userId }),
+    },
+    mode
+  );
 }
 
-export function confirmSeat(eventId, seatCode, userId) {
-  return request(`/events/${eventId}/confirm`, {
-    method: 'POST',
-    body: JSON.stringify({ seatCode, userId }),
-  });
+export function confirmSeat(eventId, seatCode, userId, mode = 'optimized') {
+  return request(
+    `/events/${eventId}/confirm`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ seatCode, userId }),
+    },
+    mode
+  );
 }
 
-export function fetchEventBookings(eventId) {
-  return request(`/events/${eventId}/bookings`);
+export function fetchEventBookings(eventId, mode = 'optimized') {
+  return request(`/events/${eventId}/bookings`, {}, mode);
 }
 
-export function resetEvent(eventId) {
-  return request(`/events/${eventId}/reset`, {
-    method: 'POST',
-  });
+export function fetchEventTelemetry(eventId, mode = 'optimized') {
+  return request(`/events/${eventId}/telemetry`, {}, mode);
+}
+
+export function resetEvent(eventId, mode = 'optimized') {
+  return request(`/events/${eventId}/reset`, { method: 'POST' }, mode);
 }

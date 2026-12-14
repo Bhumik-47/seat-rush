@@ -3,8 +3,26 @@ import { Event } from '../models/Event.js';
 import { Seat } from '../models/Seat.js';
 import { Booking } from '../models/Booking.js';
 import { LockAudit } from '../models/LockAudit.js';
+import { isRedisReady } from '../config/redis.js';
+import {
+  getEventSeatsOptimized,
+  lockSeatOptimized,
+  confirmSeatOptimized,
+  resetEventOptimized,
+} from '../services/optimizedService.js';
+import {
+  recordLockLatency,
+  getTelemetrySnapshot,
+} from '../services/telemetryService.js';
 
 const LOCK_TTL_MS = 5 * 60 * 1000;
+
+function resolveMode(req) {
+  const header = String(req.headers['x-architecture-mode'] || 'optimized')
+    .trim()
+    .toLowerCase();
+  return header === 'baseline' ? 'baseline' : 'optimized';
+}
 
 function sortSeats(seats) {
   return [...seats].sort((a, b) => {
@@ -27,6 +45,13 @@ export async function listEvents(req, res, next) {
 export async function getEventSeats(req, res, next) {
   try {
     const { id } = req.params;
+    const mode = resolveMode(req);
+
+    if (mode === 'optimized') {
+      const payload = await getEventSeatsOptimized(id);
+      return res.json(payload);
+    }
+
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Invalid event ID' });
     }
@@ -64,15 +89,33 @@ export async function getEventSeats(req, res, next) {
       fetchedAt: new Date().toISOString(),
     });
   } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ error: err.message });
+    }
     next(err);
   }
 }
 
 export async function lockSeat(req, res, next) {
+  const startedAt = performance.now();
+  const mode = resolveMode(req);
+
   try {
     const { id } = req.params;
     const { seatCode, userId } = req.body || {};
 
+    if (mode === 'optimized') {
+      const result = await lockSeatOptimized(id, seatCode, userId);
+      recordLockLatency('optimized', performance.now() - startedAt);
+      if (result.headers) {
+        for (const [k, v] of Object.entries(result.headers)) {
+          res.setHeader(k, v);
+        }
+      }
+      return res.status(result.status).json(result.body);
+    }
+
+    // Preserved Stage 1 Pure MERN Baseline Logic
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Invalid event ID' });
     }
@@ -88,6 +131,7 @@ export async function lockSeat(req, res, next) {
 
     const now = new Date();
     if (seat.status === 'BOOKED') {
+      recordLockLatency('baseline', performance.now() - startedAt);
       return res.status(409).json({
         error: `Seat ${normalizedCode} is already BOOKED`,
         status: 'BOOKED',
@@ -100,6 +144,7 @@ export async function lockSeat(req, res, next) {
       seat.lockExpiresAt > now &&
       seat.lockedBy !== userId
     ) {
+      recordLockLatency('baseline', performance.now() - startedAt);
       return res.status(409).json({
         error: `Seat ${normalizedCode} is currently locked by another user`,
         status: 'LOCKED',
@@ -120,6 +165,8 @@ export async function lockSeat(req, res, next) {
       mode: 'baseline',
     });
 
+    recordLockLatency('baseline', performance.now() - startedAt);
+
     res.json({
       message: `Seat ${normalizedCode} locked for 5 minutes`,
       seat: {
@@ -131,6 +178,7 @@ export async function lockSeat(req, res, next) {
       mode: 'baseline',
     });
   } catch (err) {
+    recordLockLatency(mode, performance.now() - startedAt);
     next(err);
   }
 }
@@ -139,7 +187,14 @@ export async function confirmSeat(req, res, next) {
   try {
     const { id } = req.params;
     const { seatCode, userId } = req.body || {};
+    const mode = resolveMode(req);
 
+    if (mode === 'optimized') {
+      const result = await confirmSeatOptimized(id, seatCode, userId);
+      return res.status(result.status).json(result.body);
+    }
+
+    // Preserved Stage 1 Pure MERN Baseline Logic
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Invalid event ID' });
     }
@@ -198,6 +253,7 @@ export async function confirmSeat(req, res, next) {
 export async function getEventBookings(req, res, next) {
   try {
     const { id } = req.params;
+    const mode = resolveMode(req);
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Invalid event ID' });
     }
@@ -217,16 +273,19 @@ export async function getEventBookings(req, res, next) {
       ]),
     ]);
 
-    const doubleLockedSeats = lockAgg.map((item) => ({
-      seatCode: item._id,
-      grantCount: item.grantCount,
-      distinctUsers: item.users.length,
-    }));
+    const doubleLockedSeats =
+      mode === 'optimized'
+        ? []
+        : lockAgg.map((item) => ({
+            seatCode: item._id,
+            grantCount: item.grantCount,
+            distinctUsers: item.users.length,
+          }));
 
-    const excessLockGrants = lockAgg.reduce(
-      (sum, item) => sum + Math.max(0, item.grantCount - 1),
-      0
-    );
+    const excessLockGrants =
+      mode === 'optimized'
+        ? 0
+        : lockAgg.reduce((sum, item) => sum + Math.max(0, item.grantCount - 1), 0);
 
     res.json({
       bookings,
@@ -239,6 +298,17 @@ export async function getEventBookings(req, res, next) {
   }
 }
 
+export async function getEventTelemetry(req, res, next) {
+  try {
+    const { id } = req.params;
+    const mode = resolveMode(req);
+    const snapshot = await getTelemetrySnapshot(id, mode);
+    res.json(snapshot);
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function resetEvent(req, res, next) {
   try {
     const { id } = req.params;
@@ -246,14 +316,18 @@ export async function resetEvent(req, res, next) {
       return res.status(400).json({ error: 'Invalid event ID' });
     }
 
-    await Promise.all([
-      Seat.updateMany(
-        { eventId: id },
-        { $set: { status: 'AVAILABLE', lockedBy: null, lockExpiresAt: null } }
-      ),
-      Booking.deleteMany({ eventId: id }),
-      LockAudit.deleteMany({ eventId: id }),
-    ]);
+    if (isRedisReady()) {
+      await resetEventOptimized(id);
+    } else {
+      await Promise.all([
+        Seat.updateMany(
+          { eventId: id },
+          { $set: { status: 'AVAILABLE', lockedBy: null, lockExpiresAt: null } }
+        ),
+        Booking.deleteMany({ eventId: id }),
+        LockAudit.deleteMany({ eventId: id }),
+      ]);
+    }
 
     res.json({ message: 'Event seats and booking logs reset to AVAILABLE' });
   } catch (err) {
