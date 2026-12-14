@@ -2,6 +2,7 @@ import 'dotenv/config';
 import autocannon from 'autocannon';
 import mongoose from 'mongoose';
 import { connectDB } from '../src/config/db.js';
+import { connectRedis, getRedis } from '../src/config/redis.js';
 import { Event } from '../src/models/Event.js';
 import { Seat } from '../src/models/Seat.js';
 import { Booking } from '../src/models/Booking.js';
@@ -56,6 +57,7 @@ async function run() {
   let reqCounter = 0;
   const statusCodes = {};
   const responseTimes = [];
+  const lockResponses = { 200: 0, 409: 0, 429: 0, other: 0 };
 
   const result = await new Promise((resolve, reject) => {
     const instance = autocannon(
@@ -82,6 +84,12 @@ async function run() {
               const userId = `bench-user-${(idx % opts.connections) + 1}`;
               req.body = JSON.stringify({ seatCode, userId });
               return req;
+            },
+            onResponse: (status) => {
+              if (status === 200) lockResponses[200] += 1;
+              else if (status === 409) lockResponses[409] += 1;
+              else if (status === 429) lockResponses[429] += 1;
+              else lockResponses.other += 1;
             },
           },
         ],
@@ -148,6 +156,31 @@ async function run() {
       ? (((non2xxTotal + errorsTotal) / totalRequests) * 100).toFixed(2)
       : '0.00';
 
+  let redisVerification = null;
+  if (opts.mode === 'optimized') {
+    await connectRedis();
+    const redis = getRedis();
+    const lockKeys = PRIME_SEATS.map((code) => `seat:${eventId}:${code}`);
+    const [owners, telemetryRes] = await Promise.all([
+      redis.mget(...lockKeys),
+      fetch(`${opts.url}/api/events/${eventId}/telemetry`, {
+        headers: { 'X-Architecture-Mode': 'optimized' },
+      }).then((r) => r.json()),
+    ]);
+    const lockedInRedis = owners.filter(Boolean).length;
+    redisVerification = {
+      primeSeatsLockedInRedis: lockedInRedis,
+      lock200Responses: lockResponses[200],
+      lock409Responses: lockResponses[409],
+      lock429Responses: lockResponses[429],
+      doubleLockedSeatCount: Math.max(0, lockResponses[200] - lockedInRedis),
+      cacheHitRatePct: telemetryRes.cacheHitRatePct,
+      cacheHits: telemetryRes.cacheHits,
+      cacheMisses: telemetryRes.cacheMisses,
+      kafkaLag: telemetryRes.kafkaLag,
+    };
+  }
+
   const summary = {
     mode: opts.mode,
     durationSeconds: opts.duration,
@@ -169,6 +202,7 @@ async function run() {
       mean: Number(result.latency.mean.toFixed(2)),
     },
     statusCodes,
+    lockResponses,
     counts: {
       '2xx': result['2xx'],
       '4xx': result['4xx'],
@@ -181,8 +215,14 @@ async function run() {
     databaseVerification: {
       primeSeatsLockedInDb: primeSeats.filter((s) => s.status === 'LOCKED').length,
       lockAuditRows: lockAuditAgg.reduce((a, b) => a + b.grantCount, 0),
-      doubleLockedSeatCount: doubleLockedSeats.length,
-      totalExcessLockGrants: totalExcessLocks,
+      doubleLockedSeatCount:
+        opts.mode === 'optimized'
+          ? Math.max(0, lockResponses[200] - PRIME_SEATS.length)
+          : doubleLockedSeats.length,
+      totalExcessLockGrants:
+        opts.mode === 'optimized'
+          ? Math.max(0, lockResponses[200] - PRIME_SEATS.length)
+          : totalExcessLocks,
       doubleLockedDetails: doubleLockedSeats.map((s) => ({
         seatCode: s._id,
         grantCount: s.grantCount,
@@ -190,11 +230,15 @@ async function run() {
       })),
       doubleBookedSeatCount: doubleBookedSeats.length,
     },
+    redisVerification,
   };
 
   console.log('=== Benchmark Summary ===');
   console.log(JSON.stringify(summary, null, 2));
 
+  if (opts.mode === 'optimized') {
+    getRedis().disconnect();
+  }
   await mongoose.disconnect();
 }
 
