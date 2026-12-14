@@ -3,12 +3,14 @@ import { Event } from '../models/Event.js';
 import { Seat } from '../models/Seat.js';
 import { Booking } from '../models/Booking.js';
 import { LockAudit } from '../models/LockAudit.js';
-import { isRedisReady } from '../config/redis.js';
+import { getRedis, isRedisReady } from '../config/redis.js';
 import {
   getEventSeatsOptimized,
   lockSeatOptimized,
+  unlockSeatOptimized,
   confirmSeatOptimized,
   resetEventOptimized,
+  getSeatTierAndPrice,
 } from '../services/optimizedService.js';
 import {
   recordLockLatency,
@@ -36,7 +38,53 @@ function sortSeats(seats) {
 export async function listEvents(req, res, next) {
   try {
     const events = await Event.find().sort({ startTime: 1 }).lean();
-    res.json({ events });
+    const now = Date.now();
+
+    const enriched = await Promise.all(
+      events.map(async (ev) => {
+        const id = ev._id.toString();
+        let availableSeats = ev.totalSeats || 100;
+        let bookedSeats = 0;
+
+        if (isRedisReady()) {
+          try {
+            const seatHash = await getRedis().hgetall(`seatmap:${id}`);
+            const vals = Object.values(seatHash);
+            if (vals.length > 0) {
+              let avail = 0;
+              let booked = 0;
+              for (const raw of vals) {
+                const s = JSON.parse(raw);
+                const expired =
+                  s.status === 'LOCKED' &&
+                  s.lockExpiresAt &&
+                  new Date(s.lockExpiresAt).getTime() <= now;
+                if (s.status === 'BOOKED') booked += 1;
+                else if (s.status === 'AVAILABLE' || expired) avail += 1;
+              }
+              availableSeats = avail;
+              bookedSeats = booked;
+              return { ...ev, availableSeats, bookedSeats };
+            }
+          } catch {
+            // fallback to MongoDB
+          }
+        }
+
+        const seats = await Seat.find({ eventId: id }).lean();
+        availableSeats = seats.filter(
+          (s) =>
+            s.status === 'AVAILABLE' ||
+            (s.status === 'LOCKED' &&
+              s.lockExpiresAt &&
+              new Date(s.lockExpiresAt).getTime() <= now)
+        ).length;
+        bookedSeats = seats.filter((s) => s.status === 'BOOKED').length;
+        return { ...ev, availableSeats, bookedSeats };
+      })
+    );
+
+    res.json({ events: enriched });
   } catch (err) {
     next(err);
   }
@@ -102,7 +150,12 @@ export async function lockSeat(req, res, next) {
 
   try {
     const { id } = req.params;
-    const { seatCode, userId } = req.body || {};
+    const { seatCode } = req.body || {};
+    const userId = req.user?.id || req.body?.userId;
+
+    if (!userId) {
+      return res.status(401).json({ error: 'Please sign in to reserve a seat' });
+    }
 
     if (mode === 'optimized') {
       const result = await lockSeatOptimized(id, seatCode, userId);
@@ -115,12 +168,11 @@ export async function lockSeat(req, res, next) {
       return res.status(result.status).json(result.body);
     }
 
-    // Preserved Stage 1 Pure MERN Baseline Logic
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Invalid event ID' });
     }
-    if (!seatCode || !userId) {
-      return res.status(400).json({ error: 'seatCode and userId are required' });
+    if (!seatCode) {
+      return res.status(400).json({ error: 'seatCode is required' });
     }
 
     const normalizedCode = String(seatCode).trim().toUpperCase();
@@ -142,7 +194,7 @@ export async function lockSeat(req, res, next) {
       seat.status === 'LOCKED' &&
       seat.lockExpiresAt &&
       seat.lockExpiresAt > now &&
-      seat.lockedBy !== userId
+      seat.lockedBy !== String(userId)
     ) {
       recordLockLatency('baseline', performance.now() - startedAt);
       return res.status(409).json({
@@ -183,27 +235,52 @@ export async function lockSeat(req, res, next) {
   }
 }
 
+export async function unlockSeat(req, res, next) {
+  try {
+    const { id } = req.params;
+    const { seatCode } = req.body || {};
+    const userId = req.user?.id || req.body?.userId;
+
+    if (!userId) {
+      return res.status(401).json({ error: 'Please sign in to release a seat' });
+    }
+
+    const result = await unlockSeatOptimized(id, seatCode, userId);
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function confirmSeat(req, res, next) {
   try {
     const { id } = req.params;
-    const { seatCode, userId } = req.body || {};
+    const { seatCode } = req.body || {};
+    const userId = req.user?.id || req.body?.userId;
     const mode = resolveMode(req);
 
+    if (!userId) {
+      return res.status(401).json({ error: 'Please sign in to complete booking' });
+    }
+
     if (mode === 'optimized') {
-      const result = await confirmSeatOptimized(id, seatCode, userId);
+      const result = await confirmSeatOptimized(id, seatCode, userId, req.user || {});
       return res.status(result.status).json(result.body);
     }
 
-    // Preserved Stage 1 Pure MERN Baseline Logic
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Invalid event ID' });
     }
-    if (!seatCode || !userId) {
-      return res.status(400).json({ error: 'seatCode and userId are required' });
+    if (!seatCode) {
+      return res.status(400).json({ error: 'seatCode is required' });
     }
 
     const normalizedCode = String(seatCode).trim().toUpperCase();
-    const seat = await Seat.findOne({ eventId: id, seatCode: normalizedCode });
+    const [event, seat] = await Promise.all([
+      Event.findById(id).lean(),
+      Seat.findOne({ eventId: id, seatCode: normalizedCode }),
+    ]);
+
     if (!seat) {
       return res.status(404).json({ error: `Seat ${normalizedCode} not found` });
     }
@@ -224,20 +301,28 @@ export async function confirmSeat(req, res, next) {
       });
     }
 
+    const { price } = getSeatTierAndPrice(normalizedCode, event?.pricing);
     seat.status = 'BOOKED';
     seat.lockedBy = null;
     seat.lockExpiresAt = null;
     await seat.save();
 
+    const bookingRef = `SR-${Date.now().toString(36).toUpperCase()}-${normalizedCode}`;
     const booking = await Booking.create({
       eventId: id,
       seatCode: normalizedCode,
       userId: String(userId),
+      userName: req.user?.name || '',
+      userEmail: req.user?.email || '',
+      bookingRef,
+      amount: price,
       status: 'CONFIRMED',
     });
 
     res.status(201).json({
       message: `Booking confirmed for seat ${normalizedCode}`,
+      bookingRef,
+      amount: price,
       booking,
       seat: {
         seatCode: seat.seatCode,
@@ -293,6 +378,44 @@ export async function getEventBookings(req, res, next) {
       doubleLockedSeatCount: doubleLockedSeats.length,
       excessLockGrants,
     });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function getMyBookings(req, res, next) {
+  try {
+    const userId = req.user.id;
+    const bookings = await Booking.find({ userId })
+      .sort({ createdAt: -1 })
+      .populate('eventId', 'title venue city category startTime pricing')
+      .lean();
+
+    const tickets = bookings.map((b) => {
+      const ev = b.eventId || {};
+      const { tier, price } = getSeatTierAndPrice(b.seatCode, ev.pricing);
+      return {
+        _id: b._id,
+        bookingRef: b.bookingRef || `SR-${String(b._id).slice(-6).toUpperCase()}-${b.seatCode}`,
+        seatCode: b.seatCode,
+        tier,
+        amount: b.amount || price,
+        status: b.status,
+        createdAt: b.createdAt,
+        holderName: b.userName || req.user.name,
+        holderEmail: b.userEmail || req.user.email,
+        event: {
+          _id: ev._id,
+          title: ev.title || 'Live Event',
+          venue: ev.venue || 'Main Arena',
+          city: ev.city || '',
+          category: ev.category || 'Concert',
+          startTime: ev.startTime,
+        },
+      };
+    });
+
+    res.json({ tickets });
   } catch (err) {
     next(err);
   }

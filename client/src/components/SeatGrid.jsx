@@ -4,7 +4,14 @@ import SeatCell from './SeatCell.jsx';
 const ROWS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
 const COLS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
-export default function SeatGrid({ seats, selectedSeatCode, currentUserId, nowMs, onSelectSeat }) {
+export default function SeatGrid({
+  seats,
+  pricing,
+  selectedSeatCode,
+  currentUserId,
+  nowMs,
+  onSelectSeat,
+}) {
   const seatMap = new Map(seats.map((s) => [s.seatCode, s]));
 
   let availableCount = 0;
@@ -23,27 +30,43 @@ export default function SeatGrid({ seats, selectedSeatCode, currentUserId, nowMs
 
   return (
     <div className="rounded-2xl border border-slate-800/90 bg-slate-900/60 p-5 shadow-xl backdrop-blur">
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div>
-          <h2 className="text-base font-semibold text-white">10×10 Arena Seat Matrix</h2>
+          <h2 className="text-base font-semibold text-white">Choose Your Seat</h2>
           <p className="text-xs text-slate-400">
-            Select an available green seat to lock for 5 minutes, or confirm your locked seat.
+            Click any green seat to reserve it for 5 minutes during checkout.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
             <span>Available ({availableCount})</span>
           </div>
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300">
             <span className="h-2 w-2 rounded-full bg-amber-400" />
-            <span>Locked ({lockedCount})</span>
+            <span>On Hold ({lockedCount})</span>
           </div>
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-500/10 border border-rose-500/30 text-rose-300">
             <span className="h-2 w-2 rounded-full bg-rose-400" />
-            <span>Booked ({bookedCount})</span>
+            <span>Sold ({bookedCount})</span>
           </div>
+        </div>
+      </div>
+
+      {/* Pricing Tier Bar */}
+      <div className="grid grid-cols-3 gap-2 mb-5 text-center text-[11px]">
+        <div className="rounded-lg border border-slate-800 bg-slate-950/70 py-1.5 px-2">
+          <span className="text-slate-400">Rows A–B VIP:</span>{' '}
+          <span className="font-semibold text-white">${pricing?.vip ?? 149}</span>
+        </div>
+        <div className="rounded-lg border border-sky-500/20 bg-sky-500/5 py-1.5 px-2">
+          <span className="text-sky-300">Rows C–E Prime:</span>{' '}
+          <span className="font-semibold text-white">${pricing?.prime ?? 89}</span>
+        </div>
+        <div className="rounded-lg border border-slate-800 bg-slate-950/70 py-1.5 px-2">
+          <span className="text-slate-400">Rows F–J Standard:</span>{' '}
+          <span className="font-semibold text-white">${pricing?.standard ?? 49}</span>
         </div>
       </div>
 
@@ -51,7 +74,7 @@ export default function SeatGrid({ seats, selectedSeatCode, currentUserId, nowMs
       <div className="mx-auto max-w-2xl mb-6">
         <div className="stage-arc h-9 rounded-t-[100%] flex items-center justify-center">
           <span className="text-[11px] font-mono tracking-[0.35em] uppercase text-sky-300/90">
-            IMAX SCREEN &amp; MAIN STAGE
+            STAGE &amp; SCREEN THIS WAY
           </span>
         </div>
       </div>
@@ -90,6 +113,7 @@ export default function SeatGrid({ seats, selectedSeatCode, currentUserId, nowMs
                 <SeatCell
                   key={code}
                   seat={seat}
+                  pricing={pricing}
                   isSelected={selectedSeatCode === code}
                   currentUserId={currentUserId}
                   nowMs={nowMs}

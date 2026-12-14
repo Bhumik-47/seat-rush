@@ -1,81 +1,108 @@
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
-import { Ticket, MapPin, Calendar, Database, Zap } from 'lucide-react';
+import { ArrowLeft, MapPin, Calendar } from 'lucide-react';
 import {
   fetchEvents,
   fetchEventSeats,
   lockSeat,
+  unlockSeat,
   confirmSeat,
-  fetchEventBookings,
-  fetchEventTelemetry,
-  resetEvent,
+  fetchMe,
+  fetchMyTickets,
+  getStoredToken,
+  setStoredToken,
 } from './api/client.js';
+import Navbar from './components/Navbar.jsx';
+import AuthModal from './components/AuthModal.jsx';
+import EventCatalog from './components/EventCatalog.jsx';
 import SeatGrid from './components/SeatGrid.jsx';
-import BookingPanel from './components/BookingPanel.jsx';
-import StressTestPanel from './components/StressTestPanel.jsx';
-import LiveBookingFeed from './components/LiveBookingFeed.jsx';
-import TelemetryPanel from './components/TelemetryPanel.jsx';
+import CheckoutPanel from './components/CheckoutPanel.jsx';
+import MyTicketsView from './components/MyTicketsView.jsx';
 
 export default function App() {
-  const [mode, setMode] = useState('optimized');
-  const [event, setEvent] = useState(null);
+  const [activeTab, setActiveTab] = useState('events');
+  const [user, setUser] = useState(null);
+  const [authModal, setAuthModal] = useState({ open: false, mode: 'login' });
+
+  const [events, setEvents] = useState([]);
+  const [selectedEventId, setSelectedEventId] = useState('');
+  const [activeEvent, setActiveEvent] = useState(null);
   const [seats, setSeats] = useState([]);
-  const [bookings, setBookings] = useState([]);
-  const [doubleLockedSeats, setDoubleLockedSeats] = useState([]);
-  const [excessLockGrants, setExcessLockGrants] = useState(0);
-  const [telemetry, setTelemetry] = useState(null);
+  const [myTickets, setMyTickets] = useState([]);
+
   const [selectedSeatCode, setSelectedSeatCode] = useState('E5');
-  const [currentUserId, setCurrentUserId] = useState(
-    () => `user-${Math.floor(1000 + Math.random() * 9000)}`
-  );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [actionMessage, setActionMessage] = useState(null);
+  const [lastConfirmedTicket, setLastConfirmedTicket] = useState(null);
 
-  const loadArena = useCallback(
-    async (eventId, activeMode = mode) => {
-      if (!eventId) return;
-      const [seatData, bookingData, telemetryData] = await Promise.all([
-        fetchEventSeats(eventId, activeMode),
-        fetchEventBookings(eventId, activeMode),
-        fetchEventTelemetry(eventId, activeMode),
-      ]);
-      setEvent(seatData.event);
-      setSeats(seatData.seats);
-      setBookings(bookingData.bookings || []);
-      setDoubleLockedSeats(bookingData.doubleLockedSeats || []);
-      setExcessLockGrants(bookingData.excessLockGrants || 0);
-      setTelemetry(telemetryData);
-    },
-    [mode]
-  );
+  const loadEventsCatalog = useCallback(async () => {
+    const { events: list } = await fetchEvents();
+    setEvents(list || []);
+    return list || [];
+  }, []);
+
+  const loadSeats = useCallback(async (eventId) => {
+    if (!eventId) return;
+    const seatData = await fetchEventSeats(eventId);
+    setActiveEvent(seatData.event);
+    setSeats(seatData.seats || []);
+  }, []);
+
+  const loadTickets = useCallback(async () => {
+    if (!getStoredToken()) {
+      setMyTickets([]);
+      return;
+    }
+    try {
+      const { tickets } = await fetchMyTickets();
+      setMyTickets(tickets || []);
+    } catch {
+      setMyTickets([]);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
-    async function init() {
+    async function bootstrap() {
       try {
-        const { events } = await fetchEvents(mode);
-        if (!active || !events?.length) return;
-        await loadArena(events[0]._id, mode);
+        if (getStoredToken()) {
+          try {
+            const { user: me } = await fetchMe();
+            if (active) setUser(me);
+          } catch {
+            setStoredToken('');
+          }
+        }
+        const list = await loadEventsCatalog();
+        if (active && list.length > 0) {
+          const firstId = list[0]._id;
+          setSelectedEventId(firstId);
+          await loadSeats(firstId);
+        }
+        await loadTickets();
       } catch (err) {
-        setActionMessage({ type: 'error', text: err.message });
+        if (active) setActionMessage({ type: 'error', text: err.message });
       } finally {
         if (active) setLoading(false);
       }
     }
-    init();
+    bootstrap();
     return () => {
       active = false;
     };
-  }, [loadArena, mode]);
+  }, [loadEventsCatalog, loadSeats, loadTickets]);
 
   useEffect(() => {
-    if (!event?._id) return;
+    if (!selectedEventId) return;
     const pollId = setInterval(() => {
-      loadArena(event._id, mode).catch(() => {});
+      loadSeats(selectedEventId).catch(() => {});
+      if (activeTab === 'events') {
+        loadEventsCatalog().catch(() => {});
+      }
     }, 2000);
     return () => clearInterval(pollId);
-  }, [event?._id, mode, loadArena]);
+  }, [selectedEventId, activeTab, loadSeats, loadEventsCatalog]);
 
   useEffect(() => {
     const tickId = setInterval(() => setNowMs(Date.now()), 1000);
@@ -87,14 +114,58 @@ export default function App() {
     [seats, selectedSeatCode]
   );
 
+  function handleAuthSuccess({ token, user: authedUser }) {
+    setStoredToken(token);
+    setUser(authedUser);
+    setAuthModal({ open: false, mode: 'login' });
+    setActionMessage(null);
+    loadTickets();
+  }
+
+  function handleLogout() {
+    setStoredToken('');
+    setUser(null);
+    setMyTickets([]);
+    setLastConfirmedTicket(null);
+    setActionMessage(null);
+  }
+
+  async function handleSelectEvent(eventId) {
+    setSelectedEventId(eventId);
+    setActionMessage(null);
+    setLastConfirmedTicket(null);
+    await loadSeats(eventId);
+    setActiveTab('book');
+  }
+
   async function handleLock() {
-    if (!event?._id || !selectedSeatCode) return;
+    if (!user) {
+      setAuthModal({ open: true, mode: 'signup' });
+      return;
+    }
+    if (!selectedEventId || !selectedSeatCode) return;
+    setBusy(true);
+    setActionMessage(null);
+    setLastConfirmedTicket(null);
+    try {
+      const res = await lockSeat(selectedEventId, selectedSeatCode);
+      setActionMessage({ type: 'success', text: res.message });
+      await loadSeats(selectedEventId);
+    } catch (err) {
+      setActionMessage({ type: 'error', text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUnlock() {
+    if (!user || !selectedEventId || !selectedSeatCode) return;
     setBusy(true);
     setActionMessage(null);
     try {
-      const res = await lockSeat(event._id, selectedSeatCode, currentUserId, mode);
+      const res = await unlockSeat(selectedEventId, selectedSeatCode);
       setActionMessage({ type: 'success', text: res.message });
-      await loadArena(event._id, mode);
+      await loadSeats(selectedEventId);
     } catch (err) {
       setActionMessage({ type: 'error', text: err.message });
     } finally {
@@ -103,28 +174,26 @@ export default function App() {
   }
 
   async function handleConfirm() {
-    if (!event?._id || !selectedSeatCode) return;
-    setBusy(true);
-    setActionMessage(null);
-    try {
-      const res = await confirmSeat(event._id, selectedSeatCode, currentUserId, mode);
-      setActionMessage({ type: 'success', text: res.message });
-      await loadArena(event._id, mode);
-    } catch (err) {
-      setActionMessage({ type: 'error', text: err.message });
-    } finally {
-      setBusy(false);
+    if (!user) {
+      setAuthModal({ open: true, mode: 'login' });
+      return;
     }
-  }
-
-  async function handleReset() {
-    if (!event?._id) return;
+    if (!selectedEventId || !selectedSeatCode) return;
     setBusy(true);
     setActionMessage(null);
     try {
-      const res = await resetEvent(event._id, mode);
+      const res = await confirmSeat(selectedEventId, selectedSeatCode);
       setActionMessage({ type: 'success', text: res.message });
-      await loadArena(event._id, mode);
+      setLastConfirmedTicket({
+        bookingRef: res.bookingRef,
+        seatCode: selectedSeatCode,
+        eventTitle: activeEvent?.title || 'Live Event',
+      });
+      await loadSeats(selectedEventId);
+      setTimeout(() => {
+        loadTickets();
+        loadEventsCatalog().catch(() => {});
+      }, 900);
     } catch (err) {
       setActionMessage({ type: 'error', text: err.message });
     } finally {
@@ -134,137 +203,103 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="border-b border-slate-800/80 bg-slate-950/90 backdrop-blur sticky top-0 z-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-sky-500 to-emerald-500 flex items-center justify-center shadow-lg shadow-sky-500/20">
-              <Ticket className="w-5 h-5 text-slate-950" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-lg font-bold tracking-tight text-white">SeatRush</h1>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-mono uppercase border ${
-                    mode === 'optimized'
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                  }`}
-                >
-                  {mode === 'optimized' ? 'Redis + Kafka KRaft' : 'Pure MERN Baseline'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400">
-                High-Concurrency Movie &amp; Event Ticket Booking Engine
-              </p>
-            </div>
-          </div>
+      <Navbar
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        user={user}
+        ticketCount={myTickets.length}
+        onOpenAuth={(mode) => setAuthModal({ open: true, mode })}
+        onLogout={handleLogout}
+      />
 
-          {/* Baseline vs. Optimized Mode Toggle */}
-          <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/90 p-1">
-            <button
-              type="button"
-              onClick={() => setMode('baseline')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                mode === 'baseline'
-                  ? 'bg-amber-500 text-slate-950 font-semibold shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Database className="w-3.5 h-3.5" />
-              Baseline (MERN)
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('optimized')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                mode === 'optimized'
-                  ? 'bg-emerald-500 text-slate-950 font-semibold shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Zap className="w-3.5 h-3.5" />
-              Optimized (Redis + Kafka)
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {event && (
-          <div className="rounded-2xl border border-slate-800/90 bg-gradient-to-r from-slate-900 via-slate-900/95 to-sky-950/30 p-5 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="text-[11px] font-mono uppercase tracking-widest text-sky-400">
-                Featured Live Premiere
-              </div>
-              <h2 className="text-xl font-bold text-white mt-0.5">{event.title}</h2>
-              <div className="flex flex-wrap items-center gap-4 mt-2 text-xs text-slate-400">
-                <span className="inline-flex items-center gap-1.5">
-                  <MapPin className="w-3.5 h-3.5 text-slate-500" />
-                  {event.venue}
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <Calendar className="w-3.5 h-3.5 text-slate-500" />
-                  {new Date(event.startTime).toLocaleString()}
-                </span>
-              </div>
-            </div>
-            <div className="text-right font-mono">
-              <div className="text-xs text-slate-400">Active Pipeline</div>
-              <div className="text-xs text-slate-200">
-                {mode === 'optimized'
-                  ? 'SET NX EX 300 • HGETALL • Kafka 202'
-                  : 'MongoDB findOne + save • Sync Write'}
-              </div>
-            </div>
-          </div>
-        )}
-
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-7">
         {loading ? (
           <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-12 text-center text-sm text-slate-400">
-            Connecting to SeatRush Engine...
+            Loading upcoming events...
           </div>
+        ) : activeTab === 'events' ? (
+          <EventCatalog events={events} onSelectEvent={handleSelectEvent} />
+        ) : activeTab === 'tickets' ? (
+          <MyTicketsView
+            user={user}
+            tickets={myTickets}
+            onOpenAuth={(mode) => setAuthModal({ open: true, mode })}
+            onExploreEvents={() => setActiveTab('events')}
+          />
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-8 space-y-6">
-              <SeatGrid
-                seats={seats}
-                selectedSeatCode={selectedSeatCode}
-                currentUserId={currentUserId}
-                nowMs={nowMs}
-                onSelectSeat={(seat) => setSelectedSeatCode(seat.seatCode)}
-              />
+          <div className="space-y-6">
+            {activeEvent && (
+              <div className="rounded-2xl border border-slate-800/90 bg-gradient-to-r from-slate-900 via-slate-900/95 to-sky-950/30 p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('events')}
+                    className="inline-flex items-center gap-1.5 text-xs text-sky-400 hover:text-sky-300 transition"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Back to all events
+                  </button>
+                  <h2 className="text-xl font-bold text-white">{activeEvent.title}</h2>
+                  <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400">
+                    <span className="inline-flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5 text-slate-500" />
+                      {activeEvent.venue}
+                      {activeEvent.city ? ` • ${activeEvent.city}` : ''}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5 text-slate-500" />
+                      {new Date(activeEvent.startTime).toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
 
-              <TelemetryPanel telemetry={telemetry} mode={mode} />
-            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="lg:col-span-8">
+                <SeatGrid
+                  seats={seats}
+                  pricing={activeEvent?.pricing}
+                  selectedSeatCode={selectedSeatCode}
+                  currentUserId={user?.id}
+                  nowMs={nowMs}
+                  onSelectSeat={(seat) => {
+                    setSelectedSeatCode(seat.seatCode);
+                    setActionMessage(null);
+                  }}
+                />
+              </div>
 
-            <div className="lg:col-span-4 space-y-6">
-              <BookingPanel
-                selectedSeat={selectedSeat}
-                currentUserId={currentUserId}
-                onUserIdChange={setCurrentUserId}
-                nowMs={nowMs}
-                busy={busy}
-                actionMessage={actionMessage}
-                onLock={handleLock}
-                onConfirm={handleConfirm}
-                onReset={handleReset}
-              />
-
-              <StressTestPanel
-                eventId={event?._id}
-                mode={mode}
-                onCompleted={() => event?._id && loadArena(event._id, mode)}
-              />
-
-              <LiveBookingFeed
-                bookings={bookings}
-                doubleLockedSeats={doubleLockedSeats}
-                excessLockGrants={excessLockGrants}
-              />
+              <div className="lg:col-span-4">
+                <CheckoutPanel
+                  event={activeEvent}
+                  selectedSeat={selectedSeat}
+                  user={user}
+                  nowMs={nowMs}
+                  busy={busy}
+                  actionMessage={actionMessage}
+                  lastConfirmedTicket={lastConfirmedTicket}
+                  onRequireAuth={() => setAuthModal({ open: true, mode: 'signup' })}
+                  onLock={handleLock}
+                  onUnlock={handleUnlock}
+                  onConfirm={handleConfirm}
+                  onViewTickets={() => {
+                    loadTickets();
+                    setActiveTab('tickets');
+                  }}
+                />
+              </div>
             </div>
           </div>
         )}
       </main>
+
+      <AuthModal
+        isOpen={authModal.open}
+        initialMode={authModal.mode}
+        onClose={() => setAuthModal((prev) => ({ ...prev, open: false }))}
+        onSuccess={handleAuthSuccess}
+      />
     </div>
   );
 }

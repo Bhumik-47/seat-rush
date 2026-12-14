@@ -1,10 +1,21 @@
 const BASE = '/api';
+const TOKEN_KEY = 'seat_rush_token';
 
-async function request(path, options = {}, mode = 'optimized') {
+export function getStoredToken() {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setStoredToken(token) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+async function request(path, options = {}) {
+  const token = getStoredToken();
   const res = await fetch(`${BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
-      'X-Architecture-Mode': mode,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {}),
     },
     ...options,
@@ -20,44 +31,53 @@ async function request(path, options = {}, mode = 'optimized') {
   return data;
 }
 
-export function fetchEvents(mode = 'optimized') {
-  return request('/events', {}, mode);
+export function signup(payload) {
+  return request('/auth/signup', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
-export function fetchEventSeats(eventId, mode = 'optimized') {
-  return request(`/events/${eventId}/seats`, {}, mode);
+export function login(payload) {
+  return request('/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
-export function lockSeat(eventId, seatCode, userId, mode = 'optimized') {
-  return request(
-    `/events/${eventId}/lock`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ seatCode, userId }),
-    },
-    mode
-  );
+export function fetchMe() {
+  return request('/auth/me');
 }
 
-export function confirmSeat(eventId, seatCode, userId, mode = 'optimized') {
-  return request(
-    `/events/${eventId}/confirm`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ seatCode, userId }),
-    },
-    mode
-  );
+export function fetchEvents() {
+  return request('/events');
 }
 
-export function fetchEventBookings(eventId, mode = 'optimized') {
-  return request(`/events/${eventId}/bookings`, {}, mode);
+export function fetchEventSeats(eventId) {
+  return request(`/events/${eventId}/seats`);
 }
 
-export function fetchEventTelemetry(eventId, mode = 'optimized') {
-  return request(`/events/${eventId}/telemetry`, {}, mode);
+export function lockSeat(eventId, seatCode) {
+  return request(`/events/${eventId}/lock`, {
+    method: 'POST',
+    body: JSON.stringify({ seatCode }),
+  });
 }
 
-export function resetEvent(eventId, mode = 'optimized') {
-  return request(`/events/${eventId}/reset`, { method: 'POST' }, mode);
+export function unlockSeat(eventId, seatCode) {
+  return request(`/events/${eventId}/unlock`, {
+    method: 'POST',
+    body: JSON.stringify({ seatCode }),
+  });
+}
+
+export function confirmSeat(eventId, seatCode) {
+  return request(`/events/${eventId}/confirm`, {
+    method: 'POST',
+    body: JSON.stringify({ seatCode }),
+  });
+}
+
+export function fetchMyTickets() {
+  return request('/bookings/mine');
 }

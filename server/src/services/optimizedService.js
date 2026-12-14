@@ -19,6 +19,17 @@ const COLS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
 const warmingInFlight = new Map();
 
+export function getSeatTierAndPrice(seatCode, pricing = {}) {
+  const row = String(seatCode || '')[0]?.toUpperCase();
+  if (row === 'A' || row === 'B') {
+    return { tier: 'VIP Front', price: pricing.vip ?? 149 };
+  }
+  if (row === 'C' || row === 'D' || row === 'E') {
+    return { tier: 'Prime Center', price: pricing.prime ?? 89 };
+  }
+  return { tier: 'Standard', price: pricing.standard ?? 49 };
+}
+
 function sortSeats(seats) {
   return [...seats].sort((a, b) => {
     const rowA = a.seatCode.charCodeAt(0);
@@ -154,7 +165,6 @@ export async function lockSeatOptimized(eventId, seatCode, userId) {
   const normalizedCode = String(seatCode).trim().toUpperCase();
   const normalizedUser = String(userId);
 
-  // Sliding-window rate limit check (INCR + EXPIRE)
   const rate = await checkRateLimit(normalizedUser);
   if (!rate.allowed) {
     recordRateLimitBlock();
@@ -162,7 +172,7 @@ export async function lockSeatOptimized(eventId, seatCode, userId) {
       status: 429,
       headers: { 'Retry-After': String(rate.retryAfterSec) },
       body: {
-        error: `Rate limit exceeded for ${normalizedUser} (scalper protection)`,
+        error: 'Too many requests. Please wait a moment and try again.',
         limit: rate.limit,
         currentCount: rate.currentCount,
         mode: 'optimized',
@@ -190,14 +200,13 @@ export async function lockSeatOptimized(eventId, seatCode, userId) {
     return {
       status: 409,
       body: {
-        error: `Seat ${normalizedCode} is already BOOKED`,
+        error: `Seat ${normalizedCode} is already sold`,
         status: 'BOOKED',
         mode: 'optimized',
       },
     };
   }
 
-  // Atomic mutual exclusion via Redis SET NX EX 300
   const lockKey = `seat:${eventId}:${normalizedCode}`;
   const acquired = await redis.set(lockKey, normalizedUser, 'NX', 'EX', LOCK_TTL_SEC);
 
@@ -205,7 +214,7 @@ export async function lockSeatOptimized(eventId, seatCode, userId) {
     return {
       status: 409,
       body: {
-        error: `Seat ${normalizedCode} is currently locked`,
+        error: `Seat ${normalizedCode} is currently held by another guest`,
         status: 'LOCKED',
         mode: 'optimized',
       },
@@ -225,14 +234,58 @@ export async function lockSeatOptimized(eventId, seatCode, userId) {
   return {
     status: 200,
     body: {
-      message: `Seat ${normalizedCode} atomically locked in Redis for 5 minutes`,
+      message: `Seat ${normalizedCode} reserved for 5 minutes`,
       seat: updatedSeat,
       mode: 'optimized',
     },
   };
 }
 
-export async function confirmSeatOptimized(eventId, seatCode, userId) {
+export async function unlockSeatOptimized(eventId, seatCode, userId) {
+  if (!mongoose.Types.ObjectId.isValid(eventId)) {
+    return { status: 400, body: { error: 'Invalid event ID' } };
+  }
+  if (!seatCode || !userId) {
+    return { status: 400, body: { error: 'seatCode and userId are required' } };
+  }
+
+  const normalizedCode = String(seatCode).trim().toUpperCase();
+  const normalizedUser = String(userId);
+  const redis = getRedis();
+  const lockKey = `seat:${eventId}:${normalizedCode}`;
+  const seatMapKey = `seatmap:${eventId}`;
+
+  const lockOwner = await redis.get(lockKey);
+  if (!lockOwner || lockOwner !== normalizedUser) {
+    return {
+      status: 409,
+      body: { error: `You do not hold an active reservation on seat ${normalizedCode}` },
+    };
+  }
+
+  const availableSeat = {
+    seatCode: normalizedCode,
+    status: 'AVAILABLE',
+    lockedBy: null,
+    lockExpiresAt: null,
+  };
+
+  await redis
+    .multi()
+    .del(lockKey)
+    .hset(seatMapKey, normalizedCode, JSON.stringify(availableSeat))
+    .exec();
+
+  return {
+    status: 200,
+    body: {
+      message: `Released hold on seat ${normalizedCode}`,
+      seat: availableSeat,
+    },
+  };
+}
+
+export async function confirmSeatOptimized(eventId, seatCode, userId, userMeta = {}) {
   if (!mongoose.Types.ObjectId.isValid(eventId)) {
     return { status: 400, body: { error: 'Invalid event ID' } };
   }
@@ -246,7 +299,11 @@ export async function confirmSeatOptimized(eventId, seatCode, userId) {
   const seatMapKey = `seatmap:${eventId}`;
   const lockKey = `seat:${eventId}:${normalizedCode}`;
 
-  const cachedSeatRaw = await redis.hget(seatMapKey, normalizedCode);
+  const [cachedSeatRaw, eventRaw] = await Promise.all([
+    redis.hget(seatMapKey, normalizedCode),
+    redis.get(`event:${eventId}`),
+  ]);
+
   if (cachedSeatRaw) {
     const cachedSeat = JSON.parse(cachedSeatRaw);
     if (cachedSeat.status === 'BOOKED') {
@@ -262,11 +319,14 @@ export async function confirmSeatOptimized(eventId, seatCode, userId) {
     return {
       status: 409,
       body: {
-        error: `Seat ${normalizedCode} is not actively locked by user ${normalizedUser}`,
+        error: `Seat ${normalizedCode} hold expired or belongs to another guest`,
         mode: 'optimized',
       },
     };
   }
+
+  const eventObj = eventRaw ? JSON.parse(eventRaw) : await Event.findById(eventId).lean();
+  const { price } = getSeatTierAndPrice(normalizedCode, eventObj?.pricing);
 
   const bookedSeat = {
     seatCode: normalizedCode,
@@ -295,6 +355,9 @@ export async function confirmSeatOptimized(eventId, seatCode, userId) {
           eventId,
           seatCode: normalizedCode,
           userId: normalizedUser,
+          userName: userMeta.name || '',
+          userEmail: userMeta.email || '',
+          amount: price,
           confirmedAt,
         }),
       },
@@ -305,9 +368,11 @@ export async function confirmSeatOptimized(eventId, seatCode, userId) {
     status: 202,
     body: {
       status: 'ACCEPTED',
-      message: `Booking queued via Kafka for seat ${normalizedCode} (202 Accepted)`,
+      message: `Ticket confirmed for seat ${normalizedCode}`,
       bookingRef,
+      amount: price,
       seat: bookedSeat,
+      confirmedAt,
       mode: 'optimized',
     },
   };

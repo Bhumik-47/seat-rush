@@ -41,7 +41,16 @@ async function startWorker() {
         const raw = message.value ? message.value.toString() : '';
         try {
           const payload = JSON.parse(raw);
-          const { eventId, seatCode, userId, bookingRef, confirmedAt } = payload;
+          const {
+            eventId,
+            seatCode,
+            userId,
+            userName,
+            userEmail,
+            bookingRef,
+            amount,
+            confirmedAt,
+          } = payload;
 
           if (
             !eventId ||
@@ -63,6 +72,10 @@ async function startWorker() {
                   eventId: eventObjId,
                   seatCode: normalizedCode,
                   userId: String(userId),
+                  userName: String(userName || ''),
+                  userEmail: String(userEmail || ''),
+                  bookingRef: String(bookingRef || `SR-${normalizedCode}`),
+                  amount: Number(amount || 0),
                   status: 'CONFIRMED',
                   createdAt: confirmedAt ? new Date(confirmedAt) : new Date(),
                 },
